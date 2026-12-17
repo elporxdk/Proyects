@@ -126,6 +126,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
+// El hook vive junto a su Provider a proposito: moverlo obligaria a cambiar todos
+// los imports de `useAuth`, y lo unico que cuesta es el fast refresh de este fichero.
+// eslint-disable-next-line react-refresh/only-export-components
 export function useAuth() {
   const ctx = useContext(AuthContext);
   if (!ctx) {

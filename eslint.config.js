@@ -34,4 +34,14 @@ export default defineConfig([
       'react-refresh/only-export-components': 'off',
     },
   },
+  {
+    // Componentes generados por shadcn: exportan sus variantes (`buttonVariants`,
+    // `tabsListVariants`) junto al componente, que es como shadcn los entrega. Se
+    // dejan tal cual para poder regenerarlos con `npx shadcn add` sin repetir el
+    // arreglo; lo unico que se pierde es el fast refresh de esos ficheros en dev.
+    files: ['src/components/ui/**/*.tsx'],
+    rules: {
+      'react-refresh/only-export-components': 'off',
+    },
+  },
 ])
