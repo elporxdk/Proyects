@@ -19,6 +19,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 _RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTUALIZAR = os.path.join(_RAIZ, "actualizar.sh")
@@ -59,7 +60,8 @@ def puerto_abierto(puerto):
         return False
 
 
-class PruebasActualizar(unittest.TestCase):
+class BaseActualizar(unittest.TestCase):
+    """El GitHub y la Pi de mentira, y las ayudas (sin pruebas)."""
 
     def setUp(self):
         #  En una Pi con MEDIBOT abierto, el actualizador lo veria (puerto
@@ -176,7 +178,9 @@ class PruebasActualizar(unittest.TestCase):
     def explicar(self, r):
         return f"\n--- salida ---\n{r.stdout}\n--- errores ---\n{r.stderr}"
 
-    # ------------------------------------------------------------ pruebas
+
+
+class PruebasActualizar(BaseActualizar):
 
     def test_si_ya_esta_al_dia_no_cambia_nada(self):
         antes = self.head_pi()
@@ -439,12 +443,120 @@ class PruebasActualizar(unittest.TestCase):
         self.assertIn("HAY VERSION NUEVA", r.stdout)
         self.assertIn("desactivada", r.stdout)
 
+    def test_sin_terminal_no_pide_contrasena(self):
+        """El boton de la interfaz no tiene terminal: si hay que repasar
+        instalar.sh y sudo pide contraseña, no se queda colgado esperando; el
+        codigo se actualiza y el instalador queda pendiente."""
+        self.escribir(self.trabajo, "instalar.sh", INSTALAR_FALSO.format(version=2))
+        nuevo = self.subir("instalador nuevo")
+        r = self.actualizar("--sin-terminal")
+        self.assertEqual(r.returncode, 0, self.explicar(r))
+        self.assertEqual(self.head_pi(), nuevo)
+        self.assertEqual(self.instalador_ejecutado(), 0)
+        self.assertTrue(os.path.exists(
+            os.path.join(self.home, ".medibot", "instalar-pendiente")))
+
+    def test_sin_terminal_con_medibot_abierto_instala(self):
+        """Desde la interfaz MEDIBOT esta abierto por definicion: aun asi se
+        instala (lo pidio el usuario) y avisa de que hay que reiniciar."""
+        self.medibot_abierto()
+        self.escribir(self.trabajo, "medibot/otro.py", OTRO_PY.replace("100", "120"))
+        nuevo = self.subir("velocidad 120")
+        r = self.actualizar("--sin-terminal")
+        self.assertEqual(r.returncode, 0, self.explicar(r))
+        self.assertEqual(self.head_pi(), nuevo)
+        self.assertIn("cierralo y vuelve a abrirlo", r.stdout)
+
     def test_como_root_no(self):
         if os.geteuid() != 0:
             self.skipTest("solo se puede probar siendo root")
         r = self.actualizar()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("root", r.stderr)
+
+
+class PruebasActualizadorInterfaz(BaseActualizar):
+    """medibot_actualizador.py (lo que usa la ventana de Actualizaciones)
+    contra el mismo GitHub y la misma Pi de mentira."""
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, os.path.join(_RAIZ, "medibot"))
+        self.addCleanup(sys.path.remove, os.path.join(_RAIZ, "medibot"))
+        import medibot_actualizador
+        self.mod = medibot_actualizador
+        parche = mock.patch.dict(os.environ, self.env, clear=True)
+        parche.start()
+        self.addCleanup(parche.stop)
+
+    def test_al_dia(self):
+        e = self.mod.comprobar(self.pi)
+        self.assertTrue(e.ok, e.error)
+        self.assertFalse(e.hay_nueva)
+        self.assertIn("primera version", e.instalada)
+        self.assertIn("al dia", e.resumen())
+
+    def test_ve_lo_nuevo_sin_instalarlo(self):
+        antes = self.head_pi()
+        self.escribir(self.trabajo, "medibot/otro.py", OTRO_PY.replace("100", "120"))
+        self.subir("velocidad 120")
+        e = self.mod.comprobar(self.pi)
+        self.assertTrue(e.ok, e.error)
+        self.assertEqual(e.cambios, ["velocidad 120"])
+        self.assertIn("velocidad 120", e.nueva)
+        self.assertIn("1 cambio", e.resumen())
+        #  Mirar no cambia ni un fichero.
+        self.assertEqual(self.head_pi(), antes)
+        self.assertIn("VELOCIDAD = 100", self.leer(self.pi, "medibot/otro.py"))
+
+    def test_instala_y_pasa_la_salida_sin_colores(self):
+        self.escribir(self.trabajo, "medibot/otro.py", OTRO_PY.replace("100", "120"))
+        nuevo = self.subir("velocidad 120")
+        lineas = []
+        codigo = self.mod.instalar(self.pi, al_escribir=lineas.append)
+        texto = "\n".join(lineas)
+        self.assertEqual(codigo, 0, texto)
+        self.assertEqual(self.head_pi(), nuevo)
+        self.assertIn("velocidad 120", texto)
+        self.assertNotIn("\x1b", texto)
+        self.assertFalse(self.mod.comprobar(self.pi, descargar=False).hay_nueva)
+
+    def test_version_rota_no_se_instala(self):
+        antes = self.head_pi()
+        self.escribir(self.trabajo, "medibot/otro.py", "def roto(:\n")
+        self.subir("rompe")
+        lineas = []
+        codigo = self.mod.instalar(self.pi, al_escribir=lineas.append)
+        self.assertNotEqual(codigo, 0)
+        self.assertEqual(self.head_pi(), antes)
+
+    def test_sin_internet(self):
+        self.git(self.pi, "remote", "set-url", "origin",
+                 os.path.join(self.tmp, "no-existe.git"))
+        e = self.mod.comprobar(self.pi)
+        self.assertTrue(e.ok, e.error)          # lo descargado de antes vale
+        self.assertIn("Sin conexion", e.resumen())
+
+    def test_otra_rama(self):
+        self.git(self.pi, "checkout", "-q", "-b", "pruebas")
+        e = self.mod.comprobar(self.pi)
+        self.assertFalse(e.ok)
+        self.assertIn("pruebas", e.error)
+
+    def test_no_es_un_repo(self):
+        e = self.mod.comprobar(os.path.join(self.tmp, "home"))
+        self.assertFalse(e.ok)
+
+    def test_reinicio(self):
+        self.assertFalse(self.mod.reinicio_pedido())
+        self.assertFalse(self.mod.reiniciar_si_se_pidio("x.py"))
+        self.mod.pedir_reinicio()
+        self.assertTrue(self.mod.reinicio_pedido())
+        with mock.patch.object(self.mod.os, "execv") as execv:
+            self.mod.reiniciar_si_se_pidio("/ruta/main.py", argv=[])
+        execv.assert_called_once()
+        self.assertEqual(execv.call_args[0][1][1:], ["/ruta/main.py"])
+        self.assertFalse(self.mod.reinicio_pedido())   # la marca se consume
 
 
 if __name__ == "__main__":

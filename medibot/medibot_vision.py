@@ -1572,6 +1572,91 @@ class AnalizadorAsincrono:
                 self._proximo = t_inicio + self.ritmo.intervalo(ahora)
 
 
+# =============================================================================
+# Preparar fotogramas para la interfaz (Tk) sin reservar memoria
+# =============================================================================
+class PreparadorRGB:
+    """Escala un fotograma BGR y lo pasa a RGB usando SIEMPRE los mismos
+    buffers (dst=). Lo usa la interfaz Tk en cada repintado.
+
+    POR QUE: antes cada repintado reservaba dos imagenes nuevas (la escalada
+    y la RGB) en el hilo de Tk, 20 veces por segundo y por camara, y ademas
+    escalaba con INTER_LINEAR, que al REDUCIR (640->400) deja dientes de
+    sierra. Aqui:
+      - Reducir usa INTER_AREA (la imagen se ve mas nitida y sin aliasing).
+        Ampliar (pantalla completa) usa INTER_LINEAR, que es lo correcto.
+      - Si el fotograma ya tiene el tamano pedido, no se escala.
+      - Los buffers se reutilizan mientras el tamano no cambie.
+    El resultado es un array RGB contiguo listo para Image.fromarray. OJO: se
+    sobrescribe en la siguiente llamada, asi que quien lo use tiene que
+    copiarlo (PhotoImage.paste ya copia) antes de volver a llamar.
+    """
+
+    def __init__(self):
+        self._escalado = None
+        self._rgb = None
+
+    @staticmethod
+    def _buffer(actual, forma):
+        if actual is None or actual.shape != forma:
+            return np.empty(forma, dtype=np.uint8)
+        return actual
+
+    @staticmethod
+    def interpolacion(origen, destino):
+        """INTER_AREA si se reduce, INTER_LINEAR si se amplia."""
+        (ow, oh), (dw, dh) = origen, destino
+        if dw < ow or dh < oh:
+            return cv2.INTER_AREA
+        return cv2.INTER_LINEAR
+
+    def preparar(self, frame, ancho, alto):
+        ancho, alto = int(ancho), int(alto)
+        if ancho <= 0 or alto <= 0:
+            raise ValueError(f"tamano no valido: {ancho}x{alto}")
+        oh, ow = frame.shape[:2]
+        fuente = frame
+        if (ow, oh) != (ancho, alto):
+            self._escalado = self._buffer(self._escalado, (alto, ancho, 3))
+            cv2.resize(frame, (ancho, alto), dst=self._escalado,
+                       interpolation=self.interpolacion((ow, oh), (ancho, alto)))
+            fuente = self._escalado
+        self._rgb = self._buffer(self._rgb, (alto, ancho, 3))
+        cv2.cvtColor(fuente, cv2.COLOR_BGR2RGB, dst=self._rgb)
+        return self._rgb
+
+    def escalar_bgr(self, frame, ancho, alto):
+        """Solo escala (sigue en BGR), en el buffer reutilizable. Para quien
+        aun tiene que dibujar encima antes de pasarlo a RGB."""
+        ancho, alto = int(ancho), int(alto)
+        oh, ow = frame.shape[:2]
+        self._escalado = self._buffer(self._escalado, (alto, ancho, 3))
+        if (ow, oh) == (ancho, alto):
+            np.copyto(self._escalado, frame)
+        else:
+            cv2.resize(frame, (ancho, alto), dst=self._escalado,
+                       interpolation=self.interpolacion((ow, oh), (ancho, alto)))
+        return self._escalado
+
+
+def fps_grabacion(medidos, del_driver, defecto=20.0):
+    """FPS con los que abrir el VideoWriter.
+
+    POR QUE: el video se grababa SIEMPRE a 20 FPS aunque la camara entregara
+    30, asi que al reproducirlo todo iba 1,5 veces mas rapido (y a 9-14 FPS
+    reales, a camara lenta... al reves). Se usan los FPS de verdad medidos
+    en la captura; si aun no hay medida, los que dice el driver; y si nada
+    es creible, el valor de siempre. Se acota a 5..60."""
+    for valor in (medidos, del_driver):
+        try:
+            v = float(valor or 0)
+        except (TypeError, ValueError):
+            continue
+        if 1.0 <= v <= 240.0:
+            return float(min(60.0, max(5.0, round(v, 1))))
+    return float(defecto)
+
+
 def congelar_gc(log=print):
     """Saca del recolector de basura todo lo que existe ahora (gc.freeze).
 

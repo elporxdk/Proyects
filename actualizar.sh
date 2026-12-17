@@ -49,6 +49,10 @@
 #                         pide contraseña, y no toca un MEDIBOT abierto
 #    --al-arrancar        la que lanza la orden 'medibot' antes de arrancar:
 #                         instala lo que el temporizador ya descargo
+#    --sin-terminal       la que usa el boton "Actualizaciones" de la
+#                         interfaz: como a mano, pero sin nadie para escribir
+#                         la contraseña (si hay que repasar instalar.sh y
+#                         sudo la pide, se deja anotado para hacerlo a mano)
 #
 #  Variables:
 #    MEDIBOT_DIR=/otra/carpeta   copia de MEDIBOT a actualizar (por defecto,
@@ -230,7 +234,7 @@ descargar() {
 #  proxima vez que se actualice a mano.
 pasar_instalador() {
     local motivo="$1"
-    if [ "$MODO" = "manual" ]; then
+    if [ "$MODO" = "manual" ] && [ "$SIN_TERMINAL" != "si" ]; then
         info "Repasando la instalacion ($motivo): ejecutando instalar.sh"
         if bash "$DESTINO/instalar.sh"; then
             rm -f "$INSTALAR_PENDIENTE"
@@ -587,11 +591,13 @@ desactivar_auto() {
 
 main() {
     MODO="manual"
+    SIN_TERMINAL="no"
     local accion="actualizar"
     for arg in "$@"; do
         case "$arg" in
             --auto)             MODO="auto" ;;
             --al-arrancar)      MODO="al-arrancar" ;;
+            --sin-terminal)     SIN_TERMINAL="si" ;;
             --estado)           accion="estado" ;;
             --activar-auto)     accion="activar" ;;
             --desactivar-auto)  accion="desactivar" ;;

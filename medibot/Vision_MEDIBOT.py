@@ -35,6 +35,7 @@ import medibot_red      # IPs reales de la LAN (para entrar desde otro equipo)
 import medibot_vision   # motor de video: buzon de frames y detectores rapidos
 import medibot_audio    # microfono de la camara (escuchar desde la web)
 import medibot_tls      # certificado propio: HTTPS en casa, sin nada de fuera
+import medibot_actualizador   # buscar/instalar versiones nuevas desde la GUI
 
 # Limitar los hilos internos de OpenCV: con un hilo por camara mas la interfaz
 # y el servidor web, dejar que OpenCV use todos los nucleos provocaba peleas
@@ -1071,6 +1072,13 @@ def read_frame_from_camera(camera, camera_index, destino=None):
         print(f"Error leyendo frame de cámara {camera_index}: {e}")
         return False, None
 
+def _fps_driver(camera):
+    """FPS que dice el driver (0 si no lo sabe). Para grabar a velocidad real."""
+    try:
+        return float(camera.get(cv2.CAP_PROP_FPS) or 0.0)
+    except Exception:
+        return 0.0
+
 # ================= PROCESAMIENTO SIMULTÁNEO DE AMBAS CÁMARAS =======
 #  CAPTURA Y ANALISIS VAN SEPARADOS (ver medibot_vision.AnalizadorAsincrono).
 #
@@ -1351,17 +1359,19 @@ def process_camera(camera_index):
                     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                     video_filename = os.path.join(VIDEO_PATH, "camara1", f"video_cam1_{timestamp}.avi")
                     fourcc = cv2.VideoWriter_fourcc(*'XVID')
-                    video_writer1 = cv2.VideoWriter(video_filename, fourcc, 20.0, (ancho_rec, alto_rec))
+                    fps_rec = medibot_vision.fps_grabacion(fps1, _fps_driver(camera))
+                    video_writer1 = cv2.VideoWriter(video_filename, fourcc, fps_rec, (ancho_rec, alto_rec))
                     recording_cam1 = True
-                    print(f"Cámara 1 comenzó a grabar: {video_filename} ({ancho_rec}x{alto_rec})")
+                    print(f"Cámara 1 comenzó a grabar: {video_filename} ({ancho_rec}x{alto_rec} a {fps_rec} FPS)")
 
                 if not es_principal and not recording_cam2:
                     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                     video_filename = os.path.join(VIDEO_PATH, "camara2", f"video_cam2_{timestamp}.avi")
                     fourcc = cv2.VideoWriter_fourcc(*'XVID')
-                    video_writer2 = cv2.VideoWriter(video_filename, fourcc, 20.0, (ancho_rec, alto_rec))
+                    fps_rec = medibot_vision.fps_grabacion(fps2, _fps_driver(camera))
+                    video_writer2 = cv2.VideoWriter(video_filename, fourcc, fps_rec, (ancho_rec, alto_rec))
                     recording_cam2 = True
-                    print(f"Cámara 2 comenzó a grabar: {video_filename} ({ancho_rec}x{alto_rec})")
+                    print(f"Cámara 2 comenzó a grabar: {video_filename} ({ancho_rec}x{alto_rec} a {fps_rec} FPS)")
 
                 if es_principal and video_writer1 is not None:
                     video_writer1.write(processed_frame)
@@ -5294,19 +5304,64 @@ def _pintar_panel(indice, label, seq_vista):
     cada GUI_REFRESCO_MS, son ~11 ms de CPU por segundo con dos camaras. Ese
     es el precio de que la web reciba la imagen nitida; si en la Raspberry
     resultara caro, se reduce con MEDIBOT_GUI_MS (menos repintados)."""
+    #  Panel que no se ve (otra pestana abierta, la camara a pantalla
+    #  completa, ventana minimizada): no se gasta CPU en escalarlo. Se deja
+    #  la secuencia como estaba para pintarlo en cuanto vuelva a verse.
+    if not _panel_visible(label):
+        return seq_vista
     frame, seq = frame_hub.obtener_si_nuevo(indice, seq_vista)
     if frame is None:
         return seq_vista
     try:
-        if frame.shape[1] != VIEW_W or frame.shape[0] != VIEW_H:
-            frame = cv2.resize(frame, (VIEW_W, VIEW_H))
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        imgtk = ImageTk.PhotoImage(image=Image.fromarray(rgb))
-        label.imgtk = imgtk          # referencia viva: si no, Tk la recolecta
-        label.configure(image=imgtk)
+        rgb = _preparadores[indice].preparar(frame, VIEW_W, VIEW_H)
+        _volcar_en_label(label, rgb)
     except Exception as e:
         print(f"Error actualizando GUI cámara {indice + 1}: {e}")
     return seq
+
+
+# Un preparador por panel (buffers reutilizados, ver medibot_vision.PreparadorRGB).
+_preparadores = {0: medibot_vision.PreparadorRGB(),
+                 1: medibot_vision.PreparadorRGB(),
+                 "fs": medibot_vision.PreparadorRGB()}
+
+
+def _panel_visible(widget):
+    """False solo cuando es SEGURO que el panel no se ve: pantalla completa
+    abierta, ventana minimizada o el panel esta en una pestana que no es la
+    seleccionada. (No se usa winfo_viewable: sin gestor de ventanas, o en
+    algunos escritorios de la Pi, devuelve 0 aunque se vea, y el video se
+    quedaria congelado.)"""
+    try:
+        if fs_win is not None and widget is not fs_label:
+            return False          # pantalla completa tapa todo lo demas
+        if root.state() == "iconic":
+            return False
+        pestana = notebook.select()
+        if pestana and str(widget).startswith(str(notebook) + ".") \
+                and not str(widget).startswith(pestana + "."):
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def _volcar_en_label(label, rgb):
+    """Pone la imagen RGB en el label REUTILIZANDO su PhotoImage.
+
+    Antes se creaba un PhotoImage nuevo en cada repintado: Tk reservaba una
+    imagen nueva, el label se reconfiguraba (relayout) y la vieja se liberaba
+    al recolectarla Python. Con paste() se escriben los pixeles en la MISMA
+    imagen de Tk; solo se crea otra si cambia el tamano."""
+    alto, ancho = rgb.shape[:2]
+    imagen = Image.fromarray(rgb)
+    actual = getattr(label, "imgtk", None)
+    if actual is not None and (actual.width(), actual.height()) == (ancho, alto):
+        actual.paste(imagen)
+        return
+    imgtk = ImageTk.PhotoImage(image=imagen)
+    label.imgtk = imgtk          # referencia viva: si no, Tk la recolecta
+    label.configure(image=imgtk)
 
 
 def update_gui():
@@ -5383,12 +5438,10 @@ def update_gui():
             sw, sh = fs_win.winfo_width(), fs_win.winfo_height()
             if src is not None and sw > 10 and sh > 10:
                 _ultima_seq_fs = seq
-                big = cv2.resize(src, (sw, sh))
+                prep = _preparadores["fs"]
+                big = prep.escalar_bgr(src, sw, sh)
                 fs_geom = draw_joystick_overlay(big)
-                rgb = cv2.cvtColor(big, cv2.COLOR_BGR2RGB)
-                imtk = ImageTk.PhotoImage(image=Image.fromarray(rgb))
-                fs_label.imgtk = imtk
-                fs_label.configure(image=imtk)
+                _volcar_en_label(fs_label, prep.preparar(big, sw, sh))
         except Exception:
             pass
 
@@ -6109,6 +6162,251 @@ def close_fullscreen():
         fs_win = None
         fs_label = None
 
+# ================= ACTUALIZACIONES DESDE GITHUB ============================
+#  Ventana para ver si hay version nueva en GitHub e instalarla sin abrir una
+#  terminal. Por dentro llama al mismo actualizar.sh (medibot-actualizar), con
+#  todas sus protecciones. Lo lento (red, git) va en un hilo; el hilo NUNCA
+#  toca Tk: deja mensajes en una cola que se vacia con root.after.
+import queue as _queue
+
+_act_cola = _queue.Queue()
+_act = {"win": None, "ocupado": False, "estado": None, "instalada": False}
+
+
+def _act_en_hilo(funcion, *args):
+    threading.Thread(target=funcion, args=args, daemon=True,
+                     name="actualizaciones").start()
+
+
+def _act_btn_texto():
+    estado = _act["estado"]
+    if _act["instalada"]:
+        return "REINICIAR PARA ACTUALIZAR"
+    if estado is not None and estado.hay_nueva:
+        return "ACTUALIZAR (hay version nueva)"
+    return "ACTUALIZACIONES"
+
+
+def _act_refrescar_boton():
+    destacar = _act["instalada"] or (_act["estado"] is not None and _act["estado"].hay_nueva)
+    _set_widget('act_btn', actualizar_btn, text=_act_btn_texto(),
+                style="Accent.TButton" if destacar else "TButton")
+
+
+def _act_comprobar_al_arrancar():
+    if not _act["ocupado"]:
+        _act["ocupado"] = True
+        _act_en_hilo(_act_trabajo_comprobar, True)
+
+
+def _act_trabajo_comprobar(descargar=True):
+    _act_cola.put(("estado", medibot_actualizador.comprobar(descargar=descargar)))
+
+
+def _act_trabajo_instalar():
+    codigo = medibot_actualizador.instalar(
+        al_escribir=lambda linea: _act_cola.put(("linea", linea)))
+    _act_cola.put(("fin", codigo))
+
+
+def _act_vaciar_cola():
+    """Lleva a la interfaz lo que han dejado los hilos (se llama con after)."""
+    try:
+        while True:
+            tipo, dato = _act_cola.get_nowait()
+            if tipo == "estado":
+                _act["ocupado"] = False
+                _act["estado"] = dato
+                _act_pintar_estado()
+            elif tipo == "linea":
+                _act_log(dato)
+            elif tipo == "fin":
+                _act["ocupado"] = False
+                if dato == 0:
+                    _act["instalada"] = True
+                    _act_log("")
+                    _act_log("Listo. Pulsa REINICIAR MEDIBOT para usar la version nueva.")
+                else:
+                    _act_log("")
+                    _act_log(f"La actualizacion no se completo (codigo {dato}). "
+                             "MEDIBOT sigue con la version que tenia.")
+                _act_pintar_estado()
+                #  Volver a mirar (sin descargar) para que la lista de cambios
+                #  pendientes refleje lo que de verdad quedo instalado.
+                _act["ocupado"] = True
+                _act_en_hilo(_act_trabajo_comprobar, False)
+    except _queue.Empty:
+        pass
+    _act_refrescar_boton()
+    root.after(150, _act_vaciar_cola)
+
+
+def _act_log(texto):
+    w = _act.get("log")
+    if _act["win"] is None or w is None:
+        return
+    try:
+        w.configure(state=tk.NORMAL)
+        w.insert(tk.END, texto + "\n")
+        w.see(tk.END)
+        w.configure(state=tk.DISABLED)
+    except Exception:
+        pass
+
+
+def _act_pintar_estado():
+    if _act["win"] is None:
+        return
+    e = _act["estado"]
+    try:
+        if _act["ocupado"] and e is None:
+            _act["lbl_estado"].config(text="Buscando en GitHub...", foreground=tc('text'))
+        elif e is not None:
+            color = tc('danger') if not e.ok else (tc('accent') if e.hay_nueva else tc('ok'))
+            _act["lbl_estado"].config(text=e.resumen(), foreground=color)
+            _act["lbl_version"].config(
+                text=f"Version instalada: {e.instalada or '?'}"
+                     + (f"\nVersion nueva:     {e.nueva}" if e.nueva else ""))
+            cambios = _act["cambios"]
+            cambios.configure(state=tk.NORMAL)
+            cambios.delete("1.0", tk.END)
+            if e.hay_nueva:
+                for c in e.cambios:
+                    cambios.insert(tk.END, f"- {c}\n")
+            else:
+                cambios.insert(tk.END, "(no hay cambios pendientes)\n")
+            if e.cambios_a_mano:
+                cambios.insert(tk.END, "\nFicheros cambiados a mano en esta Pi "
+                                       "(se guardan y se vuelven a poner al actualizar):\n")
+                for f in e.cambios_a_mano[:10]:
+                    cambios.insert(tk.END, f"  {f}\n")
+            cambios.configure(state=tk.DISABLED)
+        ocupado = _act["ocupado"]
+        _act["btn_buscar"].config(state=tk.DISABLED if ocupado else tk.NORMAL)
+        puede_instalar = (not ocupado and e is not None and e.ok and e.hay_nueva)
+        _act["btn_instalar"].config(
+            state=tk.NORMAL if puede_instalar else tk.DISABLED,
+            style="Accent.TButton" if puede_instalar else "TButton")
+        _act["btn_reiniciar"].config(
+            state=tk.NORMAL if (_act["instalada"] and not ocupado) else tk.DISABLED)
+    except Exception as ex:
+        print(f"[actualizaciones] error pintando: {ex}")
+
+
+def act_buscar():
+    if _act["ocupado"]:
+        return
+    _act["ocupado"] = True
+    _act_pintar_estado()
+    if _act["win"] is not None:
+        _act["lbl_estado"].config(text="Buscando en GitHub...", foreground=tc('text'))
+    _act_en_hilo(_act_trabajo_comprobar, True)
+
+
+def act_instalar():
+    e = _act["estado"]
+    if _act["ocupado"] or e is None or not e.hay_nueva:
+        return
+    n = len(e.cambios)
+    if not messagebox.askyesno(
+            "Instalar actualizacion",
+            f"Se va a instalar la version nueva de GitHub ({n} cambio{'s' if n != 1 else ''}).\n\n"
+            "Si algo sale mal, MEDIBOT se queda con la version que tiene ahora.\n"
+            "Al terminar, tendras que reiniciar MEDIBOT.\n\n¿Instalar ahora?",
+            parent=_act["win"] or root):
+        return
+    _act["ocupado"] = True
+    _act_log("=== Instalando la version nueva ===")
+    _act_pintar_estado()
+    _act_en_hilo(_act_trabajo_instalar)
+
+
+def act_reiniciar():
+    if _act["ocupado"] or not _act["instalada"]:
+        return
+    if recording and not messagebox.askyesno(
+            "Reiniciar MEDIBOT", "Se esta grabando video. Se guardara lo grabado "
+            "y MEDIBOT se reiniciara. ¿Continuar?", parent=_act["win"] or root):
+        return
+    medibot_actualizador.pedir_reinicio()
+    on_closing()
+
+
+def _act_cerrar():
+    if _act["win"] is not None:
+        try:
+            _act["win"].destroy()
+        except Exception:
+            pass
+    _act["win"] = None
+    _act.pop("log", None)
+
+
+def abrir_actualizaciones():
+    """Abre (o trae al frente) la ventana de Actualizaciones."""
+    if _act["win"] is not None:
+        try:
+            _act["win"].lift()
+            return
+        except Exception:
+            _act["win"] = None
+    win = tk.Toplevel(root)
+    win.title("MEDIBOT - Actualizaciones")
+    win.geometry("720x560")
+    win.configure(bg=tc('bg'))
+    win.protocol("WM_DELETE_WINDOW", _act_cerrar)
+    _act["win"] = win
+
+    marco = tk.Frame(win, bg=tc('bg'), padx=14, pady=12)
+    marco.pack(fill=tk.BOTH, expand=True)
+    tk.Label(marco, text="Actualizaciones desde GitHub", font=("Arial", 14, "bold"),
+             bg=tc('bg'), fg=tc('accent')).pack(anchor="w")
+    _act["lbl_estado"] = tk.Label(marco, text="", font=("Arial", 11, "bold"),
+                                  bg=tc('bg'), fg=tc('text'), anchor="w", justify=tk.LEFT)
+    _act["lbl_estado"].pack(fill=tk.X, pady=(8, 2))
+    _act["lbl_version"] = tk.Label(marco, text="", font=("Courier", 9),
+                                   bg=tc('bg'), fg=tc('text'), anchor="w", justify=tk.LEFT)
+    _act["lbl_version"].pack(fill=tk.X)
+
+    tk.Label(marco, text="Que trae la version nueva:", bg=tc('bg'), fg=tc('text'),
+             anchor="w").pack(fill=tk.X, pady=(10, 2))
+    _act["cambios"] = scrolledtext.ScrolledText(marco, height=8, wrap=tk.WORD,
+                                                font=("Arial", 9), state=tk.DISABLED)
+    _act["cambios"].pack(fill=tk.BOTH, expand=True)
+
+    botones = tk.Frame(marco, bg=tc('bg'))
+    botones.pack(fill=tk.X, pady=8)
+    _act["btn_buscar"] = ttk.Button(botones, text="Buscar actualizaciones", command=act_buscar)
+    _act["btn_buscar"].pack(side=tk.LEFT, padx=(0, 6))
+    _act["btn_instalar"] = ttk.Button(botones, text="Instalar", style="Accent.TButton",
+                                      command=act_instalar)
+    _act["btn_instalar"].pack(side=tk.LEFT, padx=6)
+    _act["btn_reiniciar"] = ttk.Button(botones, text="Reiniciar MEDIBOT", command=act_reiniciar)
+    _act["btn_reiniciar"].pack(side=tk.LEFT, padx=6)
+    ttk.Button(botones, text="Cerrar", command=_act_cerrar).pack(side=tk.RIGHT)
+
+    tk.Label(marco, text="Registro:", bg=tc('bg'), fg=tc('text'),
+             anchor="w").pack(fill=tk.X)
+    _act["log"] = scrolledtext.ScrolledText(marco, height=10, wrap=tk.WORD,
+                                            font=("Courier", 9), state=tk.DISABLED)
+    _act["log"].pack(fill=tk.BOTH, expand=True)
+
+    _act_pintar_estado()
+    if _act["instalada"]:
+        _act_log("La version nueva ya esta instalada. Pulsa REINICIAR MEDIBOT para usarla.")
+    act_buscar()
+
+
+actualizar_btn = ttk.Button(brand_row, text="ACTUALIZACIONES",
+                            command=abrir_actualizaciones)
+actualizar_btn.pack(side=tk.RIGHT, padx=10)
+
+#  Al arrancar se mira UNA vez en segundo plano (sin bloquear nada): si hay
+#  version nueva, el boton lo dice. MEDIBOT_BUSCAR_ACTUALIZACIONES=0 lo quita.
+if medibot_vision.leer_booleano("MEDIBOT_BUSCAR_ACTUALIZACIONES", True):
+    root.after(8000, _act_comprobar_al_arrancar)
+root.after(150, _act_vaciar_cola)
+
 # Footer
 footer_frame = tk.Frame(main_frame, bg=bg_color, pady=10)
 footer_frame.pack(side=tk.BOTTOM, fill=tk.X)
@@ -6144,3 +6442,9 @@ update_gui()
 # Ver medibot_vision.congelar_gc (MEDIBOT_GC_FREEZE=0 lo desactiva).
 medibot_vision.congelar_gc()
 root.mainloop()
+
+# "Reiniciar MEDIBOT" (ventana de Actualizaciones). Si lo lanzo main.py, el
+# reinicio lo hace main.py despues de cerrar todo con orden; si Vision se
+# abrio suelto, se reinicia aqui mismo.
+if os.environ.get(medibot_actualizador.VAR_LANZADOR) != "1":
+    medibot_actualizador.reiniciar_si_se_pidio(os.path.abspath(__file__))
