@@ -1242,6 +1242,70 @@ class PruebasBucleDeCapturaDesacoplado(unittest.TestCase):
         self.assertIn("hubo_deteccion", self.analisis)
 
 
+class PruebasPreparadorRGB(unittest.TestCase):
+    """Lo que pinta la interfaz Tk: escalar + BGR->RGB sin reservar memoria."""
+
+    def frame(self, ancho=640, alto=480):
+        f = np.zeros((alto, ancho, 3), np.uint8)
+        f[..., 0] = 255          # azul puro en BGR
+        return f
+
+    def test_escala_y_pasa_a_rgb(self):
+        rgb = mv.PreparadorRGB().preparar(self.frame(), 400, 300)
+        self.assertEqual(rgb.shape, (300, 400, 3))
+        self.assertTrue((rgb[..., 2] == 255).all())   # el azul queda al final
+        self.assertTrue((rgb[..., 0] == 0).all())
+
+    def test_reutiliza_los_buffers(self):
+        p = mv.PreparadorRGB()
+        a = p.preparar(self.frame(), 400, 300)
+        b = p.preparar(self.frame(), 400, 300)
+        self.assertIs(a, b)
+        c = p.preparar(self.frame(), 320, 240)     # otro tamano: buffer nuevo
+        self.assertEqual(c.shape, (240, 320, 3))
+
+    def test_mismo_tamano_no_escala(self):
+        f = self.frame(400, 300)
+        f[10, 10] = (1, 2, 3)
+        rgb = mv.PreparadorRGB().preparar(f, 400, 300)
+        self.assertEqual(tuple(rgb[10, 10]), (3, 2, 1))
+
+    def test_interpolacion(self):
+        self.assertEqual(mv.PreparadorRGB.interpolacion((640, 480), (400, 300)),
+                         cv2.INTER_AREA)
+        self.assertEqual(mv.PreparadorRGB.interpolacion((640, 480), (1920, 1080)),
+                         cv2.INTER_LINEAR)
+
+    def test_escalar_bgr_para_dibujar_encima(self):
+        p = mv.PreparadorRGB()
+        big = p.escalar_bgr(self.frame(), 1280, 720)
+        self.assertEqual(big.shape, (720, 1280, 3))
+        big[0, 0] = (0, 0, 255)
+        rgb = p.preparar(big, 1280, 720)
+        self.assertEqual(tuple(rgb[0, 0]), (255, 0, 0))
+
+    def test_tamano_invalido(self):
+        with self.assertRaises(ValueError):
+            mv.PreparadorRGB().preparar(self.frame(), 0, 300)
+
+
+class PruebasFpsGrabacion(unittest.TestCase):
+
+    def test_usa_lo_medido(self):
+        self.assertEqual(mv.fps_grabacion(30, 25), 30.0)
+
+    def test_sin_medida_usa_el_driver(self):
+        self.assertEqual(mv.fps_grabacion(0, 15), 15.0)
+
+    def test_sin_nada_el_de_siempre(self):
+        self.assertEqual(mv.fps_grabacion(0, 0), 20.0)
+        self.assertEqual(mv.fps_grabacion(None, "x"), 20.0)
+
+    def test_acotado(self):
+        self.assertEqual(mv.fps_grabacion(2, 0), 5.0)
+        self.assertEqual(mv.fps_grabacion(120, 0), 60.0)
+
+
 if __name__ == "__main__":
     print(f"OpenCV {cv2.__version__} | numpy {np.__version__} | Python {sys.version.split()[0]}")
     print("Sin cámara física: todo con frames sintéticos.\n")

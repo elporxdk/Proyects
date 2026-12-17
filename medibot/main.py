@@ -186,6 +186,10 @@ def ejecutar_vision():
     Devuelve False si TRONO al arrancar: en ese caso Pillbox debe SEGUIR
     VIVO (el error de Vision no puede tumbar la web del pastillero)."""
     print("Abriendo Medibot (Vision)...")
+    #  Vision sabe asi que lo ha lanzado main.py: si se pulsa "Reiniciar
+    #  MEDIBOT" (tras instalar una actualizacion), el reinicio lo hace main.py
+    #  al terminar, despues de cerrar Pillbox y el chasis con orden.
+    os.environ["MEDIBOT_LANZADOR"] = "1"
     try:
         runpy.run_path(os.path.join(BASE, ARCHIVO_VISION), run_name="__main__")
         return True
@@ -270,5 +274,18 @@ def main():
     return 0
 
 
+def reiniciar_si_se_pidio():
+    """Tras "Reiniciar MEDIBOT" en la ventana de Actualizaciones: todo ya esta
+    cerrado con orden, asi que se vuelve a arrancar este mismo lanzador con el
+    codigo nuevo (el hub serie se renueva solo al arrancar)."""
+    try:
+        import medibot_actualizador
+    except Exception:
+        return
+    medibot_actualizador.reiniciar_si_se_pidio(os.path.abspath(__file__))
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    codigo = main()
+    reiniciar_si_se_pidio()
+    sys.exit(codigo)
