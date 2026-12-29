@@ -32,10 +32,10 @@ _serial_last = {}       # último valor enviado por pin (evita repetir mensajes)
 import medibot_serial   # cliente del hub serial compartido (serial_hub.py)
 import medibot_protocolo as protocolo   # LA definicion del protocolo serie
 import medibot_red      # IPs reales de la LAN (para entrar desde otro equipo)
+import medibot_http     # gzip y revalidacion: la web pesa menos por la red
 import medibot_vision   # motor de video: buzon de frames y detectores rapidos
 import medibot_audio    # microfono de la camara (escuchar desde la web)
 import medibot_tls      # certificado propio: HTTPS en casa, sin nada de fuera
-import medibot_http     # gzip y revalidacion: la web pesa menos por la red
 
 # Limitar los hilos internos de OpenCV: con un hilo por camara mas la interfaz
 # y el servidor web, dejar que OpenCV use todos los nucleos provocaba peleas
