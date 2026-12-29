@@ -46,6 +46,7 @@ from flask import Flask, request, jsonify
 
 import medibot_serial   # cliente del hub serial compartido (serial_hub.py)
 import medibot_red      # IPs reales de la LAN (para entrar desde otro equipo)
+import medibot_http     # gzip y revalidacion: la web pesa menos por la red
 
 # ================= CONFIGURACION =================
 SERIAL_BAUD = 9600       # informativo; el baud real lo fija el hub
@@ -284,7 +285,7 @@ URL_MEDIBOT = os.environ.get("MEDIBOT_URL_VISION", "").strip()
 
 @app.route("/")
 def index():
-    return HTML_PAGE.replace("__URL_MEDIBOT__", URL_MEDIBOT)
+    return _PAGINA_INICIO
 
 
 @app.route("/data")
@@ -2080,13 +2081,22 @@ HTML_PAGE = """<!DOCTYPE html>
       setTimeout(function() {
         pedir('/arduino/estado').then(updatePos).catch(e => console.warn('[pillbox] /arduino/estado', e));
       }, 600);
-      setInterval(refreshSerial, 4000);
-      setInterval(refreshData, 12000);
+      //  Con la pestana oculta (otra app en el movil, pantalla apagada) no se
+      //  sondea: nadie esta mirando, y /arduino/estado ademas manda un GETPOS
+      //  por el puerto serie al Arduino cada vez, por cada navegador abierto.
+      //  Al volver a la pestana se pone todo al dia de golpe.
+      const siVisible = fn => function() { if (!document.hidden) { fn(); } };
+      const verificarPosicion = function() {
+        pedir('/arduino/estado').then(updatePos).catch(e => console.warn('[pillbox] /arduino/estado', e));
+      };
+      setInterval(siVisible(refreshSerial), 4000);
+      setInterval(siVisible(refreshData), 12000);
       // Verificacion periodica de la posicion real (detecta desincronizacion,
       // ej. tras un reinicio del Arduino o un dispensado automatico).
-      setInterval(function() {
-        pedir('/arduino/estado').then(updatePos).catch(e => console.warn('[pillbox] /arduino/estado', e));
-      }, 20000);
+      setInterval(siVisible(verificarPosicion), 20000);
+      document.addEventListener('visibilitychange', function() {
+        if (!document.hidden) { refreshSerial(); refreshData(); verificarPosicion(); }
+      });
     }
 
     // ===== Tema claro / oscuro (arranca en CLARO) =====
@@ -2145,35 +2155,16 @@ HTML_PAGE = """<!DOCTYPE html>
 BUILD_WEB = hashlib.sha256(HTML_PAGE.encode("utf-8")).hexdigest()[:8]
 
 
-@app.after_request
-def _sin_cache(respuesta):
-    """Prohibe guardar en cache la interfaz y las respuestas de la API.
-
-    EL FALLO QUE ARREGLA
-    --------------------
-    La web es UNA sola pagina con el JavaScript escrito DENTRO del HTML. Flask
-    no mandaba ninguna cabecera de cache, asi que el navegador era libre de
-    guardarse esa pagina y reutilizarla durante horas o dias. Al actualizar el
-    codigo en la Pi, el navegador seguia ejecutando el HTML viejo: el servidor
-    esta bien y la interfaz sale exactamente igual que antes.
-
-    Se ve clarisimo en el Pastillero, porque los datos SI se refrescan (/data
-    y /serial/status son peticiones nuevas que no se cachean) mientras que los
-    textos, los colores y el tema se quedan como estaban: lo que cambia viene
-    del servidor, lo que no cambia viene de la copia guardada.
-
-    Un Ctrl+F5 lo arregla a mano, pero hay que repetirlo en cada dispositivo y
-    en un movil casi nadie sabe hacerlo. Con no-store el navegador no puede
-    quedarse una copia vieja.
-
-    Vision_MEDIBOT.py ya llevaba esta cabecera desde que le paso lo mismo; el
-    Pastillero se habia quedado sin ella.
-    """
-    respuesta.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-    respuesta.headers["Pragma"] = "no-cache"          # proxies y HTTP/1.0
-    respuesta.headers["Expires"] = "0"
-    respuesta.headers["X-Pillbox-Build"] = BUILD_WEB
-    return respuesta
+#  Cache, gzip y revalidacion de la pagina en un solo sitio (para TODAS las
+#  respuestas): ver medibot_http.py. La API va con "no-store" como siempre; la
+#  pagina con "no-cache" + ETag, asi el navegador pregunta SIEMPRE antes de
+#  usar su copia (no puede volver a enseñar un HTML viejo) y, si no ha
+#  cambiado, recibe un 304 vacio en vez de volver a bajarla entera.
+_PAGINA_INICIO = HTML_PAGE.replace("__URL_MEDIBOT__", URL_MEDIBOT)
+medibot_http.instalar(
+    app,
+    paginas={"/": hashlib.sha256(_PAGINA_INICIO.encode("utf-8")).hexdigest()[:16]},
+    cabecera_build=("X-Pillbox-Build", BUILD_WEB))
 
 
 def _puerto_web_ocupado():

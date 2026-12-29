@@ -379,13 +379,20 @@ class PruebasCacheDeLaInterfaz(unittest.TestCase):
         self.html = plantilla_evaluada()
 
     def test_flask_prohibe_cachear(self):
-        self.assertIn("no-store", self.src,
-                      "Sin Cache-Control: no-store, un movil puede quedarse "
+        """La API va con no-store y la pagina con no-cache + ETag (el
+        navegador pregunta SIEMPRE antes de usar su copia). Lo hace
+        medibot_http; su comportamiento real se prueba en test_medibot_http."""
+        self.assertIn("medibot_http.instalar(", self.src,
+                      "Sin las cabeceras de cache, un movil puede quedarse "
                       "con la interfaz antigua indefinidamente.")
+        self.assertIn('paginas=', self.src)
 
     def test_la_cabecera_se_aplica_a_todas_las_respuestas(self):
-        self.assertIn("@app.after_request", self.src,
-                      "La cabecera debe ponerse en un solo sitio, no ruta a ruta")
+        """En un solo sitio (after_request de medibot_http), no ruta a ruta."""
+        with open(os.path.join(_MEDIBOT, "medibot_http.py"), encoding="utf-8") as f:
+            http = f.read()
+        self.assertIn("@app.after_request", http)
+        self.assertIn("no-store", http)
 
     def test_hay_huella_de_la_interfaz(self):
         """Permite saber que version esta viendo un navegador, sin adivinar."""
@@ -703,14 +710,16 @@ class PruebasCacheDelPastillero(unittest.TestCase):
         self.src = fuente_pastillero()
 
     def test_prohibe_cachear(self):
-        self.assertIn("no-store", self.src,
-                      "Sin Cache-Control: no-store, un navegador puede "
+        self.assertIn("medibot_http.instalar(", self.src,
+                      "Sin las cabeceras de cache, un navegador puede "
                       "quedarse con la interfaz antigua indefinidamente.")
 
     def test_la_cabecera_se_aplica_a_todas_las_respuestas(self):
         """En un solo sitio, no ruta a ruta: si no, la que se olvide vuelve a
-        poder cachearse."""
-        self.assertIn("@app.after_request", self.src)
+        poder cachearse. medibot_http lo hace en un after_request."""
+        self.assertNotIn("Cache-Control", self.src.split("medibot_http.instalar(")[0]
+                         .split("HTML_PAGE = ")[0],
+                         "Cabeceras de cache sueltas fuera de medibot_http")
 
     def test_hay_huella_de_la_interfaz(self):
         """Permite saber que version esta viendo un navegador, sin adivinar."""
