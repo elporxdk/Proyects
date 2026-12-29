@@ -72,12 +72,23 @@ def ensure_hub():
     return False
 
 
+def _sin_nagle(s):
+    """Desactiva Nagle: cada orden es un mensaje corto que tiene que salir YA.
+    Con un MOVE o un STOP desde el joystick lo que importa es la latencia, no
+    juntar bytes en paquetes mas grandes."""
+    try:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError):
+        pass
+
+
 def _peticion(payload, timeout, _reintentar=True):
     """Envia un dict JSON al hub y devuelve el dict de respuesta (o None).
     Si el hub esta caido (conexion rechazada), intenta relanzarlo y reintenta
     una vez. Un timeout de lectura NO relanza (el hub esta vivo pero ocupado)."""
     try:
         with socket.create_connection((HUB_HOST, HUB_PORT), timeout=2.0) as s:
+            _sin_nagle(s)
             s.sendall((json.dumps(payload) + "\n").encode())
             s.settimeout(timeout)
             buf = b""

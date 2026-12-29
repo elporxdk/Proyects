@@ -12,7 +12,7 @@ import webbrowser
 import tkinter as tk
 from tkinter import ttk, simpledialog, messagebox, scrolledtext
 from PIL import Image, ImageTk
-from flask import Flask, Response, render_template_string, jsonify, send_from_directory, request
+from flask import Flask, Response, jsonify, send_from_directory, request
 
 # ================= SALIDA POR COM (via HUB serial) =================
 # Movimiento y servos se controlan mandando ordenes al Arduino por el puerto COM
@@ -32,6 +32,7 @@ _serial_last = {}       # último valor enviado por pin (evita repetir mensajes)
 import medibot_serial   # cliente del hub serial compartido (serial_hub.py)
 import medibot_protocolo as protocolo   # LA definicion del protocolo serie
 import medibot_red      # IPs reales de la LAN (para entrar desde otro equipo)
+import medibot_http     # gzip y revalidacion: la web pesa menos por la red
 import medibot_vision   # motor de video: buzon de frames y detectores rapidos
 import medibot_audio    # microfono de la camara (escuchar desde la web)
 import medibot_tls      # certificado propio: HTTPS en casa, sin nada de fuera
@@ -689,7 +690,18 @@ def get_ip():
     Se mantiene el texto '127.0.0.1' como último recurso porque esta función se
     usa dentro de URLs ya formadas; cuando no hay red, get_ip_lista() y los
     avisos de arranque explican el problema."""
-    return medibot_red.ip_lan_principal() or "127.0.0.1"
+    ahora = time.monotonic()
+    if _ip_cache["ip"] is None or ahora - _ip_cache["t"] > IP_CACHE_TTL:
+        _ip_cache["ip"] = medibot_red.ip_lan_principal() or "127.0.0.1"
+        _ip_cache["t"] = ahora
+    return _ip_cache["ip"]
+
+#  /api/all llama a get_ip() en CADA sondeo (una vez por segundo y por
+#  navegador). Sin cache eso era recorrer todas las interfaces con ioctl y
+#  abrir dos sockets UDP cada vez para sacar una IP que casi nunca cambia.
+#  10 s es de sobra: si la Pi cambia de WiFi, se ve al momento siguiente.
+IP_CACHE_TTL = 10.0
+_ip_cache = {"ip": None, "t": 0.0}
 
 # Cache de la lista de personas registradas.
 #  POR QUE: get_registered_persons() recorre carpetas y cuenta ficheros (E/S de
@@ -2597,7 +2609,6 @@ HTML_TEMPLATE = r"""
 
     <script>
         let currentTab = 'videos';
-        let updateInterval;
 
         // ===== Avisos visibles =====
         //  Antes los fallos se tragaban con .catch(() => {}): si una ruta
@@ -3482,40 +3493,111 @@ HTML_TEMPLATE = r"""
                      (location.protocol + '//' + location.hostname + ':5001/');
         }
 
+        //  Una peticion colgada (WiFi que se cae a medias) no puede dejar el
+        //  sondeo parado para siempre: a los 8 s se corta y cuenta como fallo.
+        const LIMITE_SONDEO_MS = 8000;
+
         function fetchData() {
-            return pedirJSON('/api/all')
+            const corte = (typeof AbortController === 'function') ? new AbortController() : null;
+            const reloj = corte ? setTimeout(() => corte.abort(), LIMITE_SONDEO_MS) : null;
+            return pedirJSON('/api/all', corte ? { signal: corte.signal } : undefined)
                 .then(data => {
                     comprobarBuild(data.build_web);
                     reflejarAudio(data.audio);
                     reflejarVoz(data.voz);
                     reflejarDeteccionRojo(data.deteccion_rojo);
                     updateCameraStatus(data);
-                    if (_apiCaida) { _apiCaida = false; limpiarAviso(); }
+                    _fallosSeguidos = 0;
+                    if (_apiCaida) {
+                        _apiCaida = false;
+                        limpiarAviso();
+                        //  Si el robot se fue (WiFi, reinicio), el <img> del
+                        //  video se queda congelado en el ultimo fotograma:
+                        //  el navegador no reabre solo un MJPEG cortado.
+                        reabrirVideos();
+                    }
                 })
                 .catch(e => {
+                    _fallosSeguidos++;
                     if (!_apiCaida) {
                         _apiCaida = true;
                         avisar('Sin contacto con el robot: los datos no se actualizan', e);
                     } else {
                         console.error('[medibot] /api/all sigue fallando', e);
                     }
-                });
+                })
+                .finally(() => { if (reloj) { clearTimeout(reloj); } });
         }
-        
-        // Start updates
+
+        //  SONDEO ENCADENADO, no setInterval.
+        //  Con setInterval(fetchData, 1000) se lanzaba una peticion por
+        //  segundo PASARA LO QUE PASARA: con una red lenta (cada respuesta
+        //  tardando 2-3 s) se acumulaban peticiones en vuelo, todas
+        //  compitiendo con el video por la misma WiFi, y con el robot caido
+        //  se seguia martilleando cada segundo. Ahora la siguiente peticion
+        //  sale 1 s DESPUES de que conteste la anterior, y si falla se espera
+        //  cada vez mas (2, 4, 8, hasta 10 s) hasta que vuelve.
+        let _sondeoTimer = null;
+        let _sondeoTurno = 0;          // invalida cadenas viejas al reiniciar
+        let _fallosSeguidos = 0;
+
+        function _esperaSondeo() {
+            if (!_fallosSeguidos) { return 1000; }
+            return Math.min(10000, 1000 * Math.pow(2, Math.min(_fallosSeguidos, 4)));
+        }
+
+        function _sondear(turno) {
+            if (turno !== _sondeoTurno) { return; }
+            _sondeoTimer = null;
+            fetchData().finally(() => {
+                if (turno !== _sondeoTurno) { return; }   // se paro mientras tanto
+                _sondeoTimer = setTimeout(() => _sondear(turno), _esperaSondeo());
+            });
+        }
+
         function startUpdates() {
-            if (updateInterval) {
-                clearInterval(updateInterval);
-            }
-            updateInterval = setInterval(fetchData, 1000);
-            fetchData(); // Initial call
+            stopUpdates();
+            _sondear(_sondeoTurno);
         }
-        
-        // Stop updates
+
         function stopUpdates() {
-            if (updateInterval) {
-                clearInterval(updateInterval);
-                updateInterval = null;
+            _sondeoTurno++;
+            if (_sondeoTimer) {
+                clearTimeout(_sondeoTimer);
+                _sondeoTimer = null;
+            }
+        }
+
+        // ===== Video: no gastar red cuando no se mira =====
+        //  Un <img> con MJPEG sigue bajando fotogramas aunque la pestana este
+        //  en segundo plano o el movil tenga la pantalla apagada con el
+        //  navegador abierto: a 480x360 son del orden de 0,3-0,5 MB/s POR
+        //  CAMARA tirados (y datos moviles si se entra por el tunel). Al
+        //  ocultarse la pagina se corta el stream; al volver se reabre.
+        const IDS_VIDEO = ['video-stream-1', 'video-stream-2'];
+        const PIXEL_VACIO = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+
+        function pausarVideos() {
+            for (const id of IDS_VIDEO) {
+                const img = document.getElementById(id);
+                if (!img || img.dataset.pausado === '1') { continue; }
+                img.dataset.origen = img.dataset.origen || img.getAttribute('src');
+                img.dataset.pausado = '1';
+                img.src = PIXEL_VACIO;      // cambiar src cierra la conexion
+            }
+        }
+
+        function reabrirVideos() {
+            for (const id of IDS_VIDEO) {
+                const img = document.getElementById(id);
+                if (!img) { continue; }
+                const origen = (img.dataset.origen || img.getAttribute('src') || '').split('?')[0];
+                if (!origen || origen.startsWith('data:')) { continue; }
+                img.dataset.origen = origen;
+                img.dataset.pausado = '0';
+                //  ?r= distinto: Safari no reabre un stream si la URL es la
+                //  misma que ya tenia.
+                img.src = origen + '?r=' + Date.now();
             }
         }
         
@@ -3784,7 +3866,9 @@ HTML_TEMPLATE = r"""
         document.addEventListener('visibilitychange', function() {
             if (document.hidden) {
                 stopUpdates();
+                pausarVideos();
             } else {
+                reabrirVideos();
                 startUpdates();
             }
         });
@@ -3809,37 +3893,18 @@ HTML_TEMPLATE = r"""
 BUILD_WEB = hashlib.sha256(HTML_TEMPLATE.encode("utf-8")).hexdigest()[:8]
 
 
-@app.after_request
-def _sin_cache(respuesta):
-    """Prohibe guardar en cache la interfaz y las respuestas de la API.
-
-    EL FALLO QUE ARREGLA
-    --------------------
-    La web es UNA sola pagina con el JavaScript escrito dentro del propio HTML.
-    Flask no mandaba ninguna cabecera de cache, asi que el navegador era libre
-    de guardarse el HTML y reutilizarlo durante horas o dias. Cuando se corrige
-    un fallo del JavaScript, el movil sigue ejecutando el guardado: el codigo
-    del servidor esta bien y la interfaz sigue rota.
-
-    Da exactamente el cuadro que se veia:
-      * el video SI se ve, porque /video/<n> es una peticion nueva cada vez y
-        no se cachea nunca;
-      * los botones y el selector de tema NO responden, porque el HTML
-        guardado lleva dentro la version antigua del JavaScript.
-
-    Un Ctrl+F5 lo arreglaba a mano, pero en un movil casi nadie sabe hacerlo y
-    habia que repetirlo en cada dispositivo. Con no-store el navegador no puede
-    quedarse con una copia vieja.
-
-    No afecta al rendimiento del video: el MJPEG ya era una respuesta continua
-    que no se guardaba, y las respuestas de la API son estado en vivo que nunca
-    debe servirse de una copia.
-    """
-    respuesta.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-    respuesta.headers["Pragma"] = "no-cache"          # proxies y HTTP/1.0
-    respuesta.headers["Expires"] = "0"
-    respuesta.headers["X-Medibot-Build"] = BUILD_WEB
-    return respuesta
+#  Cabeceras de cache, compresion gzip y revalidacion de la pagina: ver
+#  medibot_http.py. Resumen de por que importa la cache: la web es UNA pagina
+#  con el JavaScript dentro y, sin cabeceras, el movil se quedaba ejecutando
+#  un HTML viejo guardado (el video se veia y los botones no respondian).
+#  Antes se arreglaba con "no-store", que obligaba a bajar los ~110 KB en cada
+#  recarga. Ahora la pagina va con "no-cache" + ETag: el navegador SIEMPRE
+#  pregunta antes de usar su copia (el fallo no puede volver) y si no ha
+#  cambiado recibe un 304 vacio. La API sigue con "no-store".
+#  La huella del ETag se registra mas abajo, junto a la pagina ya montada.
+_PAGINAS_REVALIDABLES = {}
+medibot_http.instalar(app, paginas=_PAGINAS_REVALIDABLES,
+                      cabecera_build=("X-Medibot-Build", BUILD_WEB))
 
 
 #  Microfono de la camara. Uno solo para todo el servidor: ALSA no deja abrir
@@ -3985,10 +4050,18 @@ def index():
     JavaScript esta lleno de llaves y no conviene darle mas trabajo del
     necesario al motor de plantillas). La huella se calcula sobre la plantilla
     CON el marcador dentro, asi que no hay circularidad."""
-    pagina = (HTML_TEMPLATE
-              .replace("__BUILD_WEB__", BUILD_WEB)
-              .replace("__URL_PASTILLERO__", URL_PASTILLERO))
-    return render_template_string(pagina)
+    return Response(_PAGINA_INICIO, mimetype="text/html")
+
+
+#  La pagina se monta UNA vez al arrancar. Antes cada visita pasaba los
+#  ~110 KB por render_template_string, que compila la plantilla de Jinja
+#  desde cero en cada llamada (no hay ninguna variable de Jinja dentro: solo
+#  los dos marcadores de arriba, que no cambian mientras corre el programa).
+_PAGINA_INICIO = (HTML_TEMPLATE
+                  .replace("__BUILD_WEB__", BUILD_WEB)
+                  .replace("__URL_PASTILLERO__", URL_PASTILLERO))
+_PAGINAS_REVALIDABLES["/"] = hashlib.sha256(
+    _PAGINA_INICIO.encode("utf-8")).hexdigest()[:16]
 
 @app.route("/video/<int:camera_index>")
 def video(camera_index):

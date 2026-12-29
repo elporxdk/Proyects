@@ -303,6 +303,11 @@ def _respuesta_status():
 
 def handle_client(conn, addr):
     conn.settimeout(120)
+    try:
+        #  Respuestas cortas que el cliente espera para seguir: sin Nagle.
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError):
+        pass
     buf = b""
     try:
         while True:
